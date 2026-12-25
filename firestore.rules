@@ -1,0 +1,855 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'laraibshafiq19@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isCustomerAccount() {
+      return isVerified()
+        && !isAdmin()
+        && (
+          !exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'customer'
+          || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == null
+        );
+    }
+
+    function isRiderAccount() {
+      return isVerified()
+        && !isAdmin()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'rider';
+    }
+
+    function isStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isNonNegNum(val) {
+      return (val is int || val is float) && val >= 0;
+    }
+
+    function isValidMembership(data) {
+      return isValidId(data.ownerId)
+        && data.memberUids is list
+        && data.memberUids.size() >= 1
+        && data.memberUids.size() <= 20
+        && isValidId(data.memberUids[0]);
+    }
+
+    function canReadRow(data) {
+      return isBootstrappedAdmin()
+        || data.ownerId == request.auth.uid
+        || (data.memberUids is list && request.auth.uid in data.memberUids);
+    }
+
+    function canWriteMemberDoc(data) {
+      return isAdmin()
+        || data.ownerId == request.auth.uid
+        || (data.memberUids is list && request.auth.uid in data.memberUids);
+    }
+
+    function isImmutableOwnershipAndCreated(inData, exData) {
+      return inData.ownerId == exData.ownerId
+        && inData.createdAt == exData.createdAt
+        && inData.updatedAt == request.time;
+    }
+
+    // Entity Validators
+    function isValidAdmin(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedAt'])
+        && isValidId(data.uid)
+        && isStr(data.email, 3, 160)
+        && data.grantedAt is timestamp;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'permissions', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'phone', 'role', 'permissions', 'active', 'riderAvailable', 'photoURL', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isStr(data.email, 3, 160)
+        && isStr(data.displayName, 1, 100)
+        && (!('phone' in data) || isStr(data.phone, 0, 30))
+        && data.role in ['admin', 'manager', 'cashier', 'baker', 'staff', 'rider', 'customer']
+        && data.permissions is list
+        && data.permissions.size() <= 20
+        && (data.permissions.size() == 0 || isStr(data.permissions[0], 1, 60))
+        && data.active is bool
+        && (!('riderAvailable' in data) || data.riderAvailable is bool)
+        && (!('photoURL' in data) || isStr(data.photoURL, 0, 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRiderProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'available', 'active', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'phone', 'available', 'active', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isStr(data.displayName, 1, 100)
+        && (!('phone' in data) || isStr(data.phone, 0, 30))
+        && data.available is bool
+        && data.active is bool
+        && isValidMembership(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['name', 'displayOrder', 'active', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'description', 'displayOrder', 'active', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && isStr(data.name, 1, 60)
+        && (!('description' in data) || isStr(data.description, 0, 240))
+        && isNonNegNum(data.displayOrder)
+        && data.active is bool
+        && isValidMembership(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data) {
+      return data.keys().hasAll(['name', 'sku', 'category', 'sellingPrice', 'costPrice', 'stockQuantity', 'lowStockThreshold', 'active', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'sku', 'category', 'description', 'sellingPrice', 'costPrice', 'stockQuantity', 'lowStockThreshold', 'imageUrl', 'active', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && isStr(data.name, 1, 100)
+        && isValidId(data.sku) && data.sku.size() <= 40
+        && isStr(data.category, 1, 60)
+        && (!('description' in data) || isStr(data.description, 0, 400))
+        && isNonNegNum(data.sellingPrice)
+        && isNonNegNum(data.costPrice)
+        && isNonNegNum(data.stockQuantity)
+        && isNonNegNum(data.lowStockThreshold)
+        && (!('imageUrl' in data) || isStr(data.imageUrl, 0, 1000))
+        && data.active is bool
+        && isValidMembership(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSale(data) {
+      return data.keys().hasAll(['receiptNumber', 'items', 'subtotal', 'discount', 'taxRate', 'taxAmount', 'grandTotal', 'paymentMethod', 'cashierName', 'status', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['receiptNumber', 'items', 'subtotal', 'discount', 'taxRate', 'taxAmount', 'grandTotal', 'paymentMethod', 'customerId', 'customerName', 'cashierName', 'status', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && isValidId(data.receiptNumber) && data.receiptNumber.size() <= 40
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 50
+        && data.items[0] is map
+        && isNonNegNum(data.subtotal)
+        && isNonNegNum(data.discount)
+        && isNonNegNum(data.taxRate)
+        && isNonNegNum(data.taxAmount)
+        && isNonNegNum(data.grandTotal)
+        && data.paymentMethod in ['Cash', 'Card', 'Online / JazzCash / EasyPaisa', 'Other']
+        && (!('customerId' in data) || isStr(data.customerId, 0, 128))
+        && (!('customerName' in data) || isStr(data.customerName, 0, 100))
+        && isStr(data.cashierName, 1, 100)
+        && data.status in ['completed', 'refunded']
+        && isValidMembership(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrder(data) {
+      return data.keys().hasAll(['orderCode', 'customerName', 'customerPhone', 'items', 'totalAmount', 'advancePaid', 'orderDate', 'deliveryDate', 'status', 'paymentStatus', 'isCustomCake', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'orderCode', 'customerName', 'customerPhone', 'customerId', 'items',
+          'subtotal', 'discountRate', 'discountAmount',
+          'totalAmount', 'advancePaid', 'orderDate', 'deliveryDate', 'status',
+          'paymentStatus', 'specialInstructions', 'deliveryAddress', 'paymentMethod',
+          'isCustomCake', 'customCake', 'isCounterPickup', 'trackingHistory',
+          'assignedRiderId', 'assignedRiderName', 'assignedRiderPhone', 'riderAssignedAt',
+          'awaitingRider', 'prepStartedAt', 'readyAt', 'outForDeliveryAt', 'deliveredAt',
+          'otpVerified', 'estimatedPrepMinutes', 'estimatedDeliveryMinutes',
+          'estimatedArrivalStart', 'estimatedArrivalEnd', 'etaNote',
+          'riderLocation', 'deliveryCoordinates', 'ownerId', 'memberUids',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.orderCode) && data.orderCode.size() <= 40
+        && isStr(data.customerName, 1, 100)
+        && isStr(data.customerPhone, 5, 30)
+        && (!('customerId' in data) || isStr(data.customerId, 0, 128))
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 50
+        && data.items[0] is map
+        && (!('subtotal' in data) || isNonNegNum(data.subtotal))
+        && (!('discountRate' in data) || isNonNegNum(data.discountRate))
+        && (!('discountAmount' in data) || isNonNegNum(data.discountAmount))
+        && isNonNegNum(data.totalAmount)
+        && isNonNegNum(data.advancePaid)
+        && isStr(data.orderDate, 1, 40)
+        && isStr(data.deliveryDate, 1, 40)
+        && data.status in ['New', 'Pending', 'Order Placed', 'Confirmed', 'Order Confirmed', 'Processing', 'Preparing', 'Ready', 'Ready for Pickup', 'Rider Assigned', 'Out for Delivery', 'Delivered', 'Cancelled']
+        && data.paymentStatus in ['Unpaid', 'Partial', 'Paid']
+        && (!('specialInstructions' in data) || isStr(data.specialInstructions, 0, 600))
+        && (!('deliveryAddress' in data) || isStr(data.deliveryAddress, 0, 300))
+        && (!('paymentMethod' in data) || isStr(data.paymentMethod, 0, 40))
+        && data.isCustomCake is bool
+        && (!('customCake' in data) || data.customCake is map)
+        && (!('isCounterPickup' in data) || data.isCounterPickup is bool)
+        && (!('trackingHistory' in data) || (data.trackingHistory is list && data.trackingHistory.size() <= 30))
+        && (!('assignedRiderId' in data) || isStr(data.assignedRiderId, 0, 128))
+        && (!('assignedRiderName' in data) || isStr(data.assignedRiderName, 0, 100))
+        && (!('assignedRiderPhone' in data) || isStr(data.assignedRiderPhone, 0, 30))
+        && (!('riderAssignedAt' in data) || data.riderAssignedAt is timestamp)
+        && (!('awaitingRider' in data) || data.awaitingRider is bool)
+        && (!('prepStartedAt' in data) || data.prepStartedAt is timestamp)
+        && (!('readyAt' in data) || data.readyAt is timestamp)
+        && (!('outForDeliveryAt' in data) || data.outForDeliveryAt is timestamp)
+        && (!('deliveredAt' in data) || data.deliveredAt is timestamp)
+        && (!('otpVerified' in data) || data.otpVerified is bool)
+        && (!('estimatedPrepMinutes' in data) || isNonNegNum(data.estimatedPrepMinutes))
+        && (!('estimatedDeliveryMinutes' in data) || isNonNegNum(data.estimatedDeliveryMinutes))
+        && (!('estimatedArrivalStart' in data) || isStr(data.estimatedArrivalStart, 0, 60))
+        && (!('estimatedArrivalEnd' in data) || isStr(data.estimatedArrivalEnd, 0, 60))
+        && (!('etaNote' in data) || isStr(data.etaNote, 0, 240))
+        && (!('riderLocation' in data) || data.riderLocation is map)
+        && (!('deliveryCoordinates' in data) || data.deliveryCoordinates is map)
+        && isValidMembership(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidOrderSecret(data) {
+      return data.keys().hasAll(['orderId', 'ownerId', 'otpCode', 'verified', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['orderId', 'ownerId', 'otpCode', 'otpSubmitted', 'verified', 'createdAt', 'updatedAt'])
+        && isValidId(data.orderId)
+        && isValidId(data.ownerId)
+        && isStr(data.otpCode, 4, 8)
+        && (!('otpSubmitted' in data) || isStr(data.otpSubmitted, 4, 8))
+        && data.verified is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomer(data) {
+      return data.keys().hasAll(['name', 'phone', 'totalSpending', 'ordersCount', 'loyaltyPoints', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'phone', 'email', 'address', 'totalSpending', 'ordersCount', 'loyaltyPoints', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && isStr(data.name, 1, 100)
+        && isStr(data.phone, 5, 30)
+        && (!('email' in data) || isStr(data.email, 0, 160))
+        && (!('address' in data) || isStr(data.address, 0, 300))
+        && isNonNegNum(data.totalSpending)
+        && isNonNegNum(data.ordersCount)
+        && isNonNegNum(data.loyaltyPoints)
+        && isValidMembership(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSupplier(data) {
+      return data.keys().hasAll(['name', 'phone', 'totalPurchased', 'totalPaid', 'outstandingBalance', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'contactPerson', 'phone', 'email', 'address', 'supplyCategory', 'totalPurchased', 'totalPaid', 'outstandingBalance', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && isStr(data.name, 1, 100)
+        && (!('contactPerson' in data) || isStr(data.contactPerson, 0, 100))
+        && isStr(data.phone, 5, 30)
+        && (!('email' in data) || isStr(data.email, 0, 160))
+        && (!('address' in data) || isStr(data.address, 0, 300))
+        && (!('supplyCategory' in data) || isStr(data.supplyCategory, 0, 80))
+        && isNonNegNum(data.totalPurchased)
+        && isNonNegNum(data.totalPaid)
+        && isNonNegNum(data.outstandingBalance)
+        && isValidMembership(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPurchase(data) {
+      return data.keys().hasAll(['invoiceNumber', 'supplierId', 'supplierName', 'ingredientName', 'quantity', 'unit', 'unitCost', 'totalCost', 'paidAmount', 'purchaseDate', 'status', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['invoiceNumber', 'supplierId', 'supplierName', 'ingredientId', 'ingredientName', 'quantity', 'unit', 'unitCost', 'totalCost', 'paidAmount', 'purchaseDate', 'status', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && isValidId(data.invoiceNumber) && data.invoiceNumber.size() <= 40
+        && isValidId(data.supplierId)
+        && isStr(data.supplierName, 1, 100)
+        && (!('ingredientId' in data) || isStr(data.ingredientId, 0, 128))
+        && isStr(data.ingredientName, 1, 100)
+        && isNonNegNum(data.quantity)
+        && isStr(data.unit, 1, 20)
+        && isNonNegNum(data.unitCost)
+        && isNonNegNum(data.totalCost)
+        && isNonNegNum(data.paidAmount)
+        && isStr(data.purchaseDate, 1, 40)
+        && data.status in ['Received', 'Partial Payment', 'Paid', 'Pending']
+        && isValidMembership(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidIngredient(data) {
+      return data.keys().hasAll(['name', 'unit', 'stockQuantity', 'lowStockThreshold', 'costPerUnit', 'expiryDate', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'unit', 'stockQuantity', 'lowStockThreshold', 'costPerUnit', 'expiryDate', 'supplierName', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && isStr(data.name, 1, 80)
+        && isStr(data.unit, 1, 20)
+        && isNonNegNum(data.stockQuantity)
+        && isNonNegNum(data.lowStockThreshold)
+        && isNonNegNum(data.costPerUnit)
+        && isStr(data.expiryDate, 1, 40)
+        && (!('supplierName' in data) || isStr(data.supplierName, 0, 100))
+        && isValidMembership(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInventoryMovement(data) {
+      return data.keys().hasAll(['itemType', 'itemId', 'itemName', 'movementType', 'quantity', 'unit', 'reason', 'recordedBy', 'ownerId', 'memberUids', 'createdAt'])
+        && data.keys().hasOnly(['itemType', 'itemId', 'itemName', 'movementType', 'quantity', 'unit', 'reason', 'recordedBy', 'ownerId', 'memberUids', 'createdAt'])
+        && data.itemType in ['ingredient', 'product']
+        && isValidId(data.itemId)
+        && isStr(data.itemName, 1, 100)
+        && data.movementType in ['IN', 'OUT', 'ADJUSTMENT']
+        && isNonNegNum(data.quantity)
+        && isStr(data.unit, 1, 20)
+        && isStr(data.reason, 1, 200)
+        && isStr(data.recordedBy, 1, 100)
+        && isValidMembership(data)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidExpense(data) {
+      return data.keys().hasAll(['category', 'title', 'amount', 'expenseDate', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['category', 'title', 'amount', 'expenseDate', 'paymentMethod', 'notes', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.category in ['Electricity', 'Gas', 'Rent', 'Salaries', 'Raw Materials', 'Packaging', 'Transportation', 'Other']
+        && isStr(data.title, 1, 120)
+        && isNonNegNum(data.amount)
+        && isStr(data.expenseDate, 1, 40)
+        && (!('paymentMethod' in data) || isStr(data.paymentMethod, 0, 40))
+        && (!('notes' in data) || isStr(data.notes, 0, 300))
+        && isValidMembership(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEmployee(data) {
+      return data.keys().hasAll(['name', 'role', 'phone', 'monthlySalary', 'joinDate', 'status', 'permissions', 'leaveBalance', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'role', 'phone', 'email', 'monthlySalary', 'joinDate', 'status', 'permissions', 'leaveBalance', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && isStr(data.name, 1, 100)
+        && data.role in ['Manager', 'Head Baker', 'Pastry Chef', 'Cashier', 'Decorator', 'Delivery Rider', 'Helper']
+        && isStr(data.phone, 5, 30)
+        && (!('email' in data) || isStr(data.email, 0, 160))
+        && isNonNegNum(data.monthlySalary)
+        && isStr(data.joinDate, 1, 40)
+        && data.status in ['Active', 'On Leave', 'Inactive']
+        && data.permissions is list && data.permissions.size() <= 20
+        && (data.permissions.size() == 0 || isStr(data.permissions[0], 1, 60))
+        && isNonNegNum(data.leaveBalance)
+        && isValidMembership(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttendance(data) {
+      return data.keys().hasAll(['employeeId', 'employeeName', 'date', 'status', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['employeeId', 'employeeName', 'date', 'status', 'checkIn', 'checkOut', 'notes', 'ownerId', 'memberUids', 'createdAt', 'updatedAt'])
+        && isValidId(data.employeeId)
+        && isStr(data.employeeName, 1, 100)
+        && isStr(data.date, 8, 20)
+        && data.status in ['Present', 'Absent', 'Late', 'Leave']
+        && (!('checkIn' in data) || isStr(data.checkIn, 0, 20))
+        && (!('checkOut' in data) || isStr(data.checkOut, 0, 20))
+        && (!('notes' in data) || isStr(data.notes, 0, 240))
+        && isValidMembership(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSettings(data) {
+      return data.keys().hasAll(['bakeryName', 'currency', 'taxRate', 'ownerId', 'memberUids', 'updatedAt'])
+        && data.keys().hasOnly(['bakeryName', 'tagline', 'phone', 'email', 'address', 'logoUrl', 'currency', 'taxRate', 'taxLabel', 'receiptHeader', 'receiptFooter', 'ownerId', 'memberUids', 'updatedAt'])
+        && isStr(data.bakeryName, 1, 100)
+        && (!('tagline' in data) || isStr(data.tagline, 0, 160))
+        && (!('phone' in data) || isStr(data.phone, 0, 30))
+        && (!('email' in data) || isStr(data.email, 0, 160))
+        && (!('address' in data) || isStr(data.address, 0, 300))
+        && (!('logoUrl' in data) || isStr(data.logoUrl, 0, 1000))
+        && data.currency == 'PKR'
+        && isNonNegNum(data.taxRate)
+        && (!('taxLabel' in data) || isStr(data.taxLabel, 0, 40))
+        && (!('receiptHeader' in data) || isStr(data.receiptHeader, 0, 240))
+        && (!('receiptFooter' in data) || isStr(data.receiptFooter, 0, 240))
+        && isValidMembership(data)
+        && data.updatedAt is timestamp;
+    }
+
+    // Collection Rules
+
+    match /admins/{adminId} {
+      allow get: if isVerified() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
+      allow list: if isBootstrappedAdmin();
+      allow create: if isBootstrappedAdmin() && isValidId(adminId) && isValidAdmin(incoming()) && incoming().grantedAt == request.time;
+      allow update: if false;
+      allow delete: if isBootstrappedAdmin() && isValidId(adminId);
+    }
+
+    match /users/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerified() && (isBootstrappedAdmin() || resource.data.uid == request.auth.uid);
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().uid == request.auth.uid
+            && incoming().role == 'customer'
+            && incoming().active == true
+            && incoming().permissions.size() == 0
+          )
+        );
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'role', 'permissions', 'active', 'riderAvailable', 'photoURL', 'updatedAt']))
+          || (
+            isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().permissions == existing().permissions
+            && incoming().active == existing().active
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'photoURL', 'riderAvailable', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(userId) && request.auth.uid != userId;
+    }
+
+    match /riderProfiles/{riderId} {
+      allow get: if isVerified() && isValidId(riderId) && (isAdmin() || canReadRow(existing()) || existing().uid == request.auth.uid);
+      allow list: if isVerified() && (canReadRow(existing()) || existing().uid == request.auth.uid);
+      allow create: if isVerified()
+        && isValidId(riderId)
+        && isValidRiderProfile(incoming())
+        && (
+          isAdmin()
+          || (incoming().uid == request.auth.uid && incoming().ownerId == request.auth.uid && isRiderAccount())
+        )
+        && request.auth.uid in incoming().memberUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(riderId)
+        && isValidRiderProfile(incoming())
+        && isImmutableOwnershipAndCreated(incoming(), existing())
+        && incoming().uid == existing().uid
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'available', 'active', 'memberUids', 'updatedAt']))
+          || (existing().uid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'available', 'updatedAt']))
+          || (!isCustomerAccount() && !isRiderAccount() && canWriteMemberDoc(existing()) && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(riderId);
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId) && (existing().active == true || (isVerified() && (isAdmin() || canReadRow(existing()))));
+      allow list: if existing().active == true || (isVerified() && canReadRow(existing()));
+      allow create: if isVerified()
+        && !isCustomerAccount()
+        && isValidId(categoryId)
+        && isValidCategory(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().memberUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && !isCustomerAccount()
+        && isValidId(categoryId)
+        && isValidCategory(incoming())
+        && isImmutableOwnershipAndCreated(incoming(), existing())
+        && canWriteMemberDoc(existing())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'displayOrder', 'active', 'memberUids', 'updatedAt']);
+      allow delete: if (isAdmin() || (!isCustomerAccount() && existing().ownerId == request.auth.uid)) && isVerified() && isValidId(categoryId);
+    }
+
+    match /products/{productId} {
+      allow get: if isValidId(productId) && (existing().active == true || (isVerified() && (isAdmin() || canReadRow(existing()))));
+      allow list: if existing().active == true || (isVerified() && canReadRow(existing()));
+      allow create: if isVerified()
+        && !isCustomerAccount()
+        && isValidId(productId)
+        && isValidProduct(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().memberUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && !isCustomerAccount()
+        && isValidId(productId)
+        && isValidProduct(incoming())
+        && isImmutableOwnershipAndCreated(incoming(), existing())
+        && canWriteMemberDoc(existing())
+        && (
+          ((isAdmin() || existing().ownerId == request.auth.uid) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sku', 'category', 'description', 'sellingPrice', 'costPrice', 'stockQuantity', 'lowStockThreshold', 'imageUrl', 'active', 'memberUids', 'updatedAt']))
+          || incoming().diff(existing()).affectedKeys().hasOnly(['stockQuantity', 'updatedAt'])
+        );
+      allow delete: if (isAdmin() || (!isCustomerAccount() && existing().ownerId == request.auth.uid)) && isVerified() && isValidId(productId);
+    }
+
+    match /sales/{saleId} {
+      allow get: if isVerified() && isValidId(saleId) && (isAdmin() || canReadRow(existing()));
+      allow list: if isVerified() && canReadRow(existing());
+      allow create: if isVerified()
+        && isValidId(saleId)
+        && isValidSale(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().memberUids
+        && incoming().status == 'completed'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(saleId)
+        && isValidSale(incoming())
+        && isImmutableOwnershipAndCreated(incoming(), existing())
+        && (
+          isAdmin()
+          || (existing().status != 'refunded' && canWriteMemberDoc(existing()))
+        )
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if (isAdmin() || existing().ownerId == request.auth.uid) && isVerified() && isValidId(saleId);
+    }
+
+    match /orders/{orderId} {
+      allow get: if isVerified() && isValidId(orderId) && (isAdmin() || canReadRow(existing()) || existing().assignedRiderId == request.auth.uid || existing().ownerId == request.auth.uid || existing().customerId == request.auth.uid);
+      allow list: if isVerified() && (canReadRow(resource.data) || resource.data.assignedRiderId == request.auth.uid || resource.data.ownerId == request.auth.uid || resource.data.customerId == request.auth.uid);
+      allow create: if isVerified()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && (incoming().ownerId == request.auth.uid || incoming().customerId == request.auth.uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(orderId)
+        && isValidOrder(incoming())
+        && isImmutableOwnershipAndCreated(incoming(), existing())
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'customerName', 'customerPhone', 'customerId', 'items',
+              'subtotal', 'discountRate', 'discountAmount', 'totalAmount',
+              'advancePaid', 'orderDate', 'deliveryDate', 'status', 'paymentStatus',
+              'specialInstructions', 'deliveryAddress', 'paymentMethod', 'isCustomCake',
+              'customCake', 'isCounterPickup', 'trackingHistory', 'assignedRiderId',
+              'assignedRiderName', 'assignedRiderPhone', 'riderAssignedAt', 'awaitingRider',
+              'prepStartedAt', 'readyAt', 'outForDeliveryAt', 'deliveredAt', 'otpVerified',
+              'estimatedPrepMinutes', 'estimatedDeliveryMinutes', 'estimatedArrivalStart',
+              'estimatedArrivalEnd', 'etaNote', 'riderLocation', 'deliveryCoordinates',
+              'memberUids', 'updatedAt'
+            ])
+          )
+          || (
+            !isCustomerAccount()
+            && !isRiderAccount()
+            && !(existing().status in ['Delivered', 'Cancelled'])
+            && canWriteMemberDoc(existing())
+            && (
+              (
+                incoming().status != 'Delivered'
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'paymentStatus', 'advancePaid', 'specialInstructions',
+                  'isCounterPickup', 'trackingHistory', 'assignedRiderId', 'assignedRiderName',
+                  'assignedRiderPhone', 'riderAssignedAt', 'awaitingRider', 'prepStartedAt',
+                  'readyAt', 'estimatedPrepMinutes', 'estimatedDeliveryMinutes',
+                  'estimatedArrivalStart', 'estimatedArrivalEnd', 'etaNote',
+                  'memberUids', 'updatedAt'
+                ])
+              )
+              || (
+                existing().isCounterPickup == true
+                && incoming().status == 'Delivered'
+                && incoming().otpVerified == true
+                && getAfter(/databases/$(database)/documents/orderSecrets/$(orderId)).data.verified == true
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'otpVerified', 'deliveredAt', 'trackingHistory',
+                  'estimatedDeliveryMinutes', 'estimatedArrivalStart', 'estimatedArrivalEnd',
+                  'etaNote', 'updatedAt'
+                ])
+              )
+            )
+          )
+          || (
+            isRiderAccount()
+            && existing().assignedRiderId == request.auth.uid
+            && !(existing().status in ['Delivered', 'Cancelled'])
+            && (
+              (
+                incoming().status in ['Rider Assigned', 'Out for Delivery']
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'outForDeliveryAt', 'trackingHistory',
+                  'estimatedDeliveryMinutes', 'estimatedArrivalStart', 'estimatedArrivalEnd',
+                  'etaNote', 'riderLocation', 'updatedAt'
+                ])
+              )
+              || (
+                existing().status == 'Out for Delivery'
+                && incoming().status == 'Delivered'
+                && incoming().otpVerified == true
+                && getAfter(/databases/$(database)/documents/orderSecrets/$(orderId)).data.verified == true
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'otpVerified', 'deliveredAt', 'trackingHistory',
+                  'estimatedDeliveryMinutes', 'estimatedArrivalStart', 'estimatedArrivalEnd',
+                  'etaNote', 'updatedAt'
+                ])
+              )
+            )
+          )
+          || (
+            (existing().ownerId == request.auth.uid || existing().customerId == request.auth.uid)
+            && existing().status in ['New', 'Pending', 'Order Placed']
+            && incoming().status == 'Cancelled'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'trackingHistory', 'etaNote', 'updatedAt'])
+          )
+        );
+      allow delete: if (isAdmin() || (!isCustomerAccount() && !isRiderAccount() && existing().ownerId == request.auth.uid)) && isVerified() && isValidId(orderId);
+    }
+
+    match /orderSecrets/{orderId} {
+      allow get: if isVerified() && isValidId(orderId) && (isAdmin() || existing().ownerId == request.auth.uid);
+      allow list: if isVerified() && (isBootstrappedAdmin() || resource.data.ownerId == request.auth.uid);
+      allow create: if isVerified()
+        && isValidId(orderId)
+        && isValidOrderSecret(incoming())
+        && incoming().orderId == orderId
+        && incoming().verified == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          incoming().ownerId == request.auth.uid
+          || (!isCustomerAccount() && !isRiderAccount() && existsAfter(/databases/$(database)/documents/orders/$(orderId)))
+        );
+      allow update: if isVerified()
+        && isValidId(orderId)
+        && isValidOrderSecret(incoming())
+        && incoming().orderId == existing().orderId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'otpSubmitted', 'updatedAt']))
+          || (
+            existing().verified == false
+            && incoming().verified == true
+            && 'otpSubmitted' in incoming()
+            && incoming().otpSubmitted == existing().otpCode
+            && get(/databases/$(database)/documents/orders/$(orderId)).data.assignedRiderId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'otpSubmitted', 'updatedAt'])
+          )
+          || (
+            !isCustomerAccount()
+            && !isRiderAccount()
+            && existing().verified == false
+            && incoming().verified == true
+            && 'otpSubmitted' in incoming()
+            && incoming().otpSubmitted == existing().otpCode
+            && get(/databases/$(database)/documents/orders/$(orderId)).data.isCounterPickup == true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'otpSubmitted', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(orderId);
+    }
+
+    match /customers/{customerId} {
+      allow get: if isVerified() && isValidId(customerId) && (isAdmin() || canReadRow(existing()));
+      allow list: if isVerified() && canReadRow(existing());
+      allow create: if isVerified()
+        && isValidId(customerId)
+        && isValidCustomer(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().memberUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(customerId)
+        && isValidCustomer(incoming())
+        && isImmutableOwnershipAndCreated(incoming(), existing())
+        && canWriteMemberDoc(existing())
+        && (
+          ((isAdmin() || existing().ownerId == request.auth.uid) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'email', 'address', 'totalSpending', 'ordersCount', 'loyaltyPoints', 'memberUids', 'updatedAt']))
+          || incoming().diff(existing()).affectedKeys().hasOnly(['totalSpending', 'ordersCount', 'loyaltyPoints', 'updatedAt'])
+        );
+      allow delete: if (isAdmin() || existing().ownerId == request.auth.uid) && isVerified() && isValidId(customerId);
+    }
+
+    match /suppliers/{supplierId} {
+      allow get: if isVerified() && isValidId(supplierId) && (isAdmin() || canReadRow(existing()));
+      allow list: if isVerified() && canReadRow(existing());
+      allow create: if isVerified()
+        && isValidId(supplierId)
+        && isValidSupplier(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().memberUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(supplierId)
+        && isValidSupplier(incoming())
+        && isImmutableOwnershipAndCreated(incoming(), existing())
+        && canWriteMemberDoc(existing())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'contactPerson', 'phone', 'email', 'address', 'supplyCategory', 'totalPurchased', 'totalPaid', 'outstandingBalance', 'memberUids', 'updatedAt']);
+      allow delete: if (isAdmin() || existing().ownerId == request.auth.uid) && isVerified() && isValidId(supplierId);
+    }
+
+    match /purchases/{purchaseId} {
+      allow get: if isVerified() && isValidId(purchaseId) && (isAdmin() || canReadRow(existing()));
+      allow list: if isVerified() && canReadRow(existing());
+      allow create: if isVerified()
+        && isValidId(purchaseId)
+        && isValidPurchase(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().memberUids
+        && exists(/databases/$(database)/documents/suppliers/$(incoming().supplierId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(purchaseId)
+        && isValidPurchase(incoming())
+        && isImmutableOwnershipAndCreated(incoming(), existing())
+        && canWriteMemberDoc(existing())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['paidAmount', 'status', 'updatedAt']);
+      allow delete: if (isAdmin() || existing().ownerId == request.auth.uid) && isVerified() && isValidId(purchaseId);
+    }
+
+    match /ingredients/{ingredientId} {
+      allow get: if isVerified() && isValidId(ingredientId) && (isAdmin() || canReadRow(existing()));
+      allow list: if isVerified() && canReadRow(existing());
+      allow create: if isVerified()
+        && isValidId(ingredientId)
+        && isValidIngredient(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().memberUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(ingredientId)
+        && isValidIngredient(incoming())
+        && isImmutableOwnershipAndCreated(incoming(), existing())
+        && canWriteMemberDoc(existing())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'unit', 'stockQuantity', 'lowStockThreshold', 'costPerUnit', 'expiryDate', 'supplierName', 'memberUids', 'updatedAt']);
+      allow delete: if (isAdmin() || existing().ownerId == request.auth.uid) && isVerified() && isValidId(ingredientId);
+    }
+
+    match /inventory/{movementId} {
+      allow get: if isVerified() && isValidId(movementId) && (isAdmin() || canReadRow(existing()));
+      allow list: if isVerified() && canReadRow(existing());
+      allow create: if isVerified()
+        && isValidId(movementId)
+        && isValidInventoryMovement(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().memberUids
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if (isAdmin() || existing().ownerId == request.auth.uid) && isVerified() && isValidId(movementId);
+    }
+
+    match /expenses/{expenseId} {
+      allow get: if isVerified() && isValidId(expenseId) && (isAdmin() || canReadRow(existing()));
+      allow list: if isVerified() && canReadRow(existing());
+      allow create: if isVerified()
+        && isValidId(expenseId)
+        && isValidExpense(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().memberUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(expenseId)
+        && isValidExpense(incoming())
+        && isImmutableOwnershipAndCreated(incoming(), existing())
+        && canWriteMemberDoc(existing())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'amount', 'expenseDate', 'paymentMethod', 'notes', 'memberUids', 'updatedAt']);
+      allow delete: if (isAdmin() || existing().ownerId == request.auth.uid) && isVerified() && isValidId(expenseId);
+    }
+
+    match /employees/{employeeId} {
+      allow get: if isVerified() && isValidId(employeeId) && (isAdmin() || canReadRow(existing()));
+      allow list: if isVerified() && canReadRow(existing());
+      allow create: if isVerified()
+        && isValidId(employeeId)
+        && isValidEmployee(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().memberUids
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(employeeId)
+        && isValidEmployee(incoming())
+        && isImmutableOwnershipAndCreated(incoming(), existing())
+        && (isAdmin() || existing().ownerId == request.auth.uid || canWriteMemberDoc(existing()))
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'phone', 'email', 'monthlySalary', 'joinDate', 'status', 'permissions', 'leaveBalance', 'memberUids', 'updatedAt']);
+      allow delete: if (isAdmin() || existing().ownerId == request.auth.uid) && isVerified() && isValidId(employeeId);
+    }
+
+    match /attendance/{attendanceId} {
+      allow get: if isVerified() && isValidId(attendanceId) && (isAdmin() || canReadRow(existing()));
+      allow list: if isVerified() && canReadRow(existing());
+      allow create: if isVerified()
+        && isValidId(attendanceId)
+        && isValidAttendance(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().memberUids
+        && exists(/databases/$(database)/documents/employees/$(incoming().employeeId))
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(attendanceId)
+        && isValidAttendance(incoming())
+        && isImmutableOwnershipAndCreated(incoming(), existing())
+        && canWriteMemberDoc(existing())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkIn', 'checkOut', 'notes', 'updatedAt']);
+      allow delete: if (isAdmin() || existing().ownerId == request.auth.uid) && isVerified() && isValidId(attendanceId);
+    }
+
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && (settingId == 'bakery' || (isVerified() && (isAdmin() || canReadRow(existing()))));
+      allow list: if isVerified() && canReadRow(existing());
+      allow create: if isVerified()
+        && isValidId(settingId)
+        && isValidSettings(incoming())
+        && incoming().ownerId == request.auth.uid
+        && request.auth.uid in incoming().memberUids
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(settingId)
+        && isValidSettings(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && (isAdmin() || incoming().ownerId == request.auth.uid)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['bakeryName', 'tagline', 'phone', 'email', 'address', 'logoUrl', 'currency', 'taxRate', 'taxLabel', 'receiptHeader', 'receiptFooter', 'memberUids', 'updatedAt']);
+      allow delete: if (isAdmin() || existing().ownerId == request.auth.uid) && isVerified() && isValidId(settingId);
+    }
+  }
+}
